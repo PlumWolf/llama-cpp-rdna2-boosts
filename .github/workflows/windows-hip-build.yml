@@ -214,6 +214,31 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Bundle ROCm runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $binPath = (python -m rocm_sdk path --bin).Trim()
+          if (-not $binPath) { throw "rocm-sdk path --bin returned empty" }
+          $bin = Join-Path $PWD "llama.cpp\build\bin"
+          foreach ($n in @("amdhip64_7.dll","rocm_kpack.dll","amd_comgr.dll","hipblas.dll","rocblas.dll")) {
+            $src = Join-Path $binPath $n
+            if (-not (Test-Path $src)) { throw "missing $src" }
+            Copy-Item $src $bin -Force
+            Write-Host "copied $n"
+          }
+          foreach ($n in @("libhipblaslt.dll","libtensilelite-host.dll","origami.dll")) {
+            $src = Join-Path $binPath $n
+            if (Test-Path $src) { Copy-Item $src $bin -Force; Write-Host "copied $n" }
+          }
+          $srcLib = Join-Path $binPath "rocblas\library"
+          if (-not (Test-Path $srcLib)) { throw "missing $srcLib" }
+          $dstLib = Join-Path $bin "rocblas\library"
+          New-Item -ItemType Directory -Force $dstLib | Out-Null
+          Copy-Item (Join-Path $srcLib '*') $dstLib -Recurse -Force
+          $n = (Get-ChildItem $dstLib -Recurse -File | Measure-Object).Count
+          Write-Host "copied rocblas\library ($n files)"
+
       - name: Verify output
         shell: pwsh
         run: |
@@ -228,8 +253,10 @@ jobs:
           foreach ($f in @("llama-server.exe","llama-cli.exe","llama-bench.exe","amdhip64_7.dll","rocblas.dll")) {
             if (-not (Test-Path (Join-Path $bin $f))) { throw "missing $f" }
           }
+          $kernels = (Get-ChildItem (Join-Path $bin "rocblas\library") -Filter "*gfx1030*" | Measure-Object).Count
+          if ($kernels -lt 100) { throw "rocBLAS gfx1030 kernels missing in package ($kernels files)" }
           $total = (Get-ChildItem $bin -Recurse -File | Measure-Object Length -Sum).Sum
-          "bin size: {0:N0} MB" -f ($total / 1MB)
+          "bin size: {0:N0} MB, gfx1030 kernels: {1}" -f ($total / 1MB), $kernels
           @(
             "rdna-boosts Windows HIP build",
             "release : ${{ steps.meta.outputs.release }}",
