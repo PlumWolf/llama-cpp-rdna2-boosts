@@ -1,5 +1,11 @@
 # llama-cpp-rdna-boosts
 
+> **Fork note (PlumWolf)**: personal fork targeting **Windows + AMD RDNA2 (`gfx1030`, RX 6800)**.
+> Builds `llama-server` / `llama-cli` / `llama-bench` via GitHub Actions with TheRock ROCm 10.2.0,
+> bundling the HIP runtime DLLs and the `rocblas\library` `gfx1030` kernels.
+> Workflow: [`.github/workflows/windows-hip-build.yml`](.github/workflows/windows-hip-build.yml).
+
+
 ## Summary Overview
 
 - **What It Is**: Upstream [llama.cpp](https://github.com/ggml-org/llama.cpp) at the pinned commit in
