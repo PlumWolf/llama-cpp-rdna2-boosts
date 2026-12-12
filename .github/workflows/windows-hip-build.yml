@@ -1,0 +1,176 @@
+name: Windows HIP build
+
+run-name: Windows HIP ${{ inputs.gpu_target }} @ ${{ inputs.patch_ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      patch_ref:
+        description: "rdna-boosts ref (branch, tag or commit)"
+        required: true
+        default: "main"
+      gpu_target:
+        description: "AMDGPU target (e.g. gfx1030)"
+        required: true
+        default: "gfx1030"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: win-hip-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    env:
+      ROCM_VERSION: "10.2.0"
+      GPU_TARGET: ${{ inputs.gpu_target }}
+
+    steps:
+      - name: Git settings (LF, identity)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.longpaths true
+          git config --global user.name  "rdna-ci"
+          git config --global user.email "ci@rdna-boosts.invalid"
+          git config --global advice.detachedHead false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Fetch rdna-boosts patch set
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q rdna
+          cd rdna
+          git remote add origin https://github.com/stew675/llama-cpp-rdna-boosts.git
+          git fetch --depth 1 origin "${{ inputs.patch_ref }}"
+          git checkout -q FETCH_HEAD
+          python - >> "$GITHUB_OUTPUT" <<'PY'
+          import json
+          d = json.load(open("release.json"))
+          print("release=" + d["release"])
+          print("base=" + d["base"])
+          print("tree=" + d["tree"])
+          PY
+          echo "patch_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+          echo "patch set: $(python -c 'import json;print(json.load(open("release.json"))["release"])')"
+
+      - name: Fetch llama.cpp at the recorded base
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="${{ steps.meta.outputs.base }}"
+          curl -fL --retry 5 --retry-delay 5 -o llama.tar.gz "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/${BASE}"
+          mkdir llama.cpp
+          tar -xzf llama.tar.gz -C llama.cpp --strip-components=1
+          cd llama.cpp
+          git init -q
+          git add -A
+          git commit -qm "llama.cpp ${BASE} (tarball)"
+          echo "base commit: $(git rev-parse --short HEAD)"
+
+      - name: Apply rdna-boosts patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd llama.cpp
+          git checkout -q -b rdna-boosts
+          export GIT_COMMITTER_NAME="rdna-boosts"
+          export GIT_COMMITTER_EMAIL="ci@rdna-boosts.invalid"
+          shopt -s nullglob
+          patches=( ../rdna/patches/00[0-9][0-9]-*.patch ../rdna/patches/03[0-9][0-9]-*.patch )
+          echo "applying ${#patches[@]} patches"
+          git am --committer-date-is-author-date "${patches[@]}"
+          base_commit="$(git rev-parse HEAD~${#patches[@]})"
+          echo "applied commits: $(git rev-list --count ${base_commit}..HEAD)"
+          git log --oneline -3
+
+      - name: Install TheRock ROCm 10.2 SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m pip install --disable-pip-version-check --no-cache-dir "rocm[devel,libraries]==$env:ROCM_VERSION" --extra-index-url https://stable.repo.amd.com/rocm/whl-next/
+          if ($LASTEXITCODE -ne 0) { throw "pip install rocm failed" }
+          python -m pip install --disable-pip-version-check ninja
+          if ($LASTEXITCODE -ne 0) { throw "pip install ninja failed" }
+          $sdk = python -c "import _rocm_sdk_devel, os; print(os.path.dirname(_rocm_sdk_devel.__file__))"
+          if (-not $sdk) { throw "could not locate _rocm_sdk_devel" }
+          Write-Host "ROCm SDK: $sdk"
+          if (-not (Test-Path (Join-Path $sdk "lib\llvm\bin\clang.exe"))) { throw "clang.exe not found under $sdk" }
+          "ROCM_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configure and build
+        shell: pwsh
+        timeout-minutes: 300
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sdk = $env:ROCM_SDK
+          $env:HIP_PATH = $sdk
+          $env:HIP_PLATFORM = "amd"
+          $env:PATH = "$sdk\bin;$env:PATH"
+          $clang   = Join-Path $sdk "lib\llvm\bin\clang.exe"
+          $clangxx = Join-Path $sdk "lib\llvm\bin\clang++.exe"
+          $prefix  = Join-Path $sdk "lib\cmake"
+          cmake -S llama.cpp -B llama.cpp/build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DGGML_HIP=ON `
+            -DGGML_HIP_RCCL=OFF `
+            -DGGML_HIP_NO_VMM=OFF `
+            -DGGML_HIP_GRAPHS=ON `
+            -DGGML_HIP_MMQ_MFMA=ON `
+            -DGGML_HIP_EXPORT_METRICS=OFF `
+            -DGGML_NATIVE=OFF `
+            -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON `
+            -DGPU_TARGETS="$env:GPU_TARGET" `
+            -DCMAKE_C_COMPILER="$clang" `
+            -DCMAKE_CXX_COMPILER="$clangxx" `
+            -DCMAKE_HIP_COMPILER="$clang" `
+            -DCMAKE_PREFIX_PATH="$prefix" `
+            -DHIP_PATH="$sdk" `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+          cmake --build llama.cpp/build --target llama-server llama-cli llama-bench --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+
+      - name: Verify output
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = Join-Path $PWD "llama.cpp\build\bin"
+          Get-ChildItem $bin | Sort-Object Name | Format-Table Name, Length
+          foreach ($f in @("llama-server.exe","llama-cli.exe","llama-bench.exe","ggml-hip.dll","amdhip64_7.dll","rocblas.dll")) {
+            if (-not (Test-Path (Join-Path $bin $f))) { throw "missing $f" }
+          }
+          $total = (Get-ChildItem $bin -Recurse -File | Measure-Object Length -Sum).Sum
+          "bin size: {0:N0} MB" -f ($total / 1MB)
+          @(
+            "rdna-boosts Windows HIP build",
+            "release : ${{ steps.meta.outputs.release }}",
+            "patch   : ${{ steps.meta.outputs.patch_sha }}",
+            "base    : ${{ steps.meta.outputs.base }}",
+            "gpu     : ${{ inputs.gpu_target }}",
+            "rocm    : $env:ROCM_VERSION",
+            "run     : ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          ) | Set-Content -Encoding utf8 (Join-Path $bin "BUILD-INFO.txt")
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-rdna-win64-${{ steps.meta.outputs.release }}-${{ inputs.gpu_target }}-${{ steps.meta.outputs.short_sha }}
+          path: llama.cpp/build/bin
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 6
