@@ -1,0 +1,53 @@
+name: Extract failed run log
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Failed workflow run id"
+        required: true
+      step_glob:
+        description: "Step log filename glob"
+        required: true
+        default: "8_*"
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download run logs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api -H "Accept: application/vnd.github+json" \
+            "/repos/${{ github.repository }}/actions/runs/${{ inputs.run_id }}/logs" > logs.zip
+          ls -l logs.zip
+          unzip -q logs.zip -d logs
+          find logs -type f | sort | sed -n '1,40p'
+
+      - name: Show failed step tail
+        run: |
+          set -euo pipefail
+          f="$(find logs -type f -name '${{ inputs.step_glob }}' | head -1)"
+          if [ -z "$f" ]; then
+            f="$(grep -rl 'cmake --build' logs | head -1)"
+          fi
+          if [ -z "$f" ]; then
+            echo "step log not found"; find logs -type f; exit 1
+          fi
+          echo "FILE: $f"
+          echo "SIZE: $(wc -c < "$f") bytes"
+          echo "===== ERROR LINES ====="
+          grep -n -i -E 'error|fatal|failed|undefined reference|LNK[0-9]+' "$f" | tail -60 || true
+          echo "===== TAIL 200 ====="
+          tail -200 "$f"
+          echo "===== ANNOTATE ====="
+          grep -i -E 'error|fatal|failed' "$f" | tail -10 | while IFS= read -r line; do
+            echo "::error::$line"
+          done
