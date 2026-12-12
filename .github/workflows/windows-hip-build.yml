@@ -101,12 +101,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          python -m pip install --disable-pip-version-check --no-cache-dir "rocm[devel,libraries]==$env:ROCM_VERSION" --extra-index-url https://stable.repo.amd.com/rocm/whl-next/
+          python -m pip install --disable-pip-version-check --no-cache-dir "rocm[devel,libraries]==$env:ROCM_VERSION" "rocm-sdk-device-gfx1030==$env:ROCM_VERSION" --extra-index-url https://stable.repo.amd.com/rocm/whl-next/
           if ($LASTEXITCODE -ne 0) { throw "pip install rocm failed" }
           python -m pip install --disable-pip-version-check ninja
           if ($LASTEXITCODE -ne 0) { throw "pip install ninja failed" }
-          $sdk = python -c "import _rocm_sdk_devel, os; print(os.path.dirname(_rocm_sdk_devel.__file__))"
-          if (-not $sdk) { throw "could not locate _rocm_sdk_devel" }
+          python -m rocm_sdk init
+          if ($LASTEXITCODE -ne 0) { throw "rocm-sdk init failed" }
+          $sdk = python -m rocm_sdk path --root
+          if ($LASTEXITCODE -ne 0 -or -not $sdk) { throw "could not locate the ROCm devel root" }
           Write-Host "ROCm SDK: $sdk"
           if (-not (Test-Path (Join-Path $sdk "lib\llvm\bin\clang.exe"))) { throw "clang.exe not found under $sdk" }
           "ROCM_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
