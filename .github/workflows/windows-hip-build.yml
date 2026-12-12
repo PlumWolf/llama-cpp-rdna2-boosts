@@ -13,6 +13,14 @@ on:
         description: "AMDGPU target (e.g. gfx1030)"
         required: true
         default: "gfx1030"
+      runner:
+        description: "GitHub runner label"
+        required: true
+        default: "windows-latest"
+      parallel:
+        description: "Parallel compile jobs"
+        required: true
+        default: "4"
 
 permissions:
   contents: read
@@ -23,11 +31,12 @@ concurrency:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 360
     env:
       ROCM_VERSION: "10.2.0"
       GPU_TARGET: ${{ inputs.gpu_target }}
+      PARALLEL: ${{ inputs.parallel }}
 
     steps:
       - name: Git settings (LF, identity)
@@ -42,7 +51,7 @@ jobs:
           git config --global advice.detachedHead false
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.13"
 
@@ -107,53 +116,113 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "pip install ninja failed" }
           python -m rocm_sdk init
           if ($LASTEXITCODE -ne 0) { throw "rocm-sdk init failed" }
-          $sdk = python -m rocm_sdk path --root
-          if ($LASTEXITCODE -ne 0 -or -not $sdk) { throw "could not locate the ROCm devel root" }
-          Write-Host "ROCm SDK: $sdk"
+          $sdk = (python -m rocm_sdk path --root).Trim()
+          $cmakePath = (python -m rocm_sdk path --cmake).Trim()
+          $binPath = (python -m rocm_sdk path --bin).Trim()
+          if (-not $sdk) { throw "could not locate the ROCm devel root" }
+          Write-Host "ROCm root : $sdk"
+          Write-Host "ROCm cmake: $cmakePath"
+          Write-Host "ROCm bin  : $binPath"
           if (-not (Test-Path (Join-Path $sdk "lib\llvm\bin\clang.exe"))) { throw "clang.exe not found under $sdk" }
+          $kernels = (Get-ChildItem (Join-Path $sdk "bin\rocblas\library") -Filter "*gfx1030*" -ErrorAction SilentlyContinue | Measure-Object).Count
+          Write-Host "gfx1030 Tensile kernel files: $kernels"
+          if ($kernels -lt 100) { throw "rocBLAS gfx1030 Tensile kernels missing ($kernels files)" }
           "ROCM_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "HIP_PATH=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CMAKE_PREFIX_PATH=$cmakePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "HIP_DEVICE_LIB_PATH=$sdk\lib\llvm\amdgcn\bitcode" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "HIP_PLATFORM=amd" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "LLVM_PATH=$sdk\lib\llvm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Add-Content -Path $env:GITHUB_PATH -Value $binPath
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path (Split-Path (Get-Command python).Source) "Scripts")
 
-      - name: Configure and build
+      - name: Configure
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sdk = $env:ROCM_SDK
+          $clang   = Join-Path $sdk "lib\llvm\bin\clang.exe"
+          $clangxx = Join-Path $sdk "lib\llvm\bin\clang++.exe"
+
+          $rc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Directory -ErrorAction SilentlyContinue |
+                  Sort-Object Name -Descending |
+                  ForEach-Object { Join-Path $_.FullName "x64\rc.exe" } |
+                  Where-Object { Test-Path $_ } |
+                  Select-Object -First 1
+          if (-not $rc) { throw "rc.exe not found" }
+          $sdkBin = Split-Path $rc
+          $mt = Join-Path $sdkBin "mt.exe"
+          if (-not (Test-Path $mt)) { throw "mt.exe not found next to rc.exe" }
+          Write-Host "Windows SDK bin: $sdkBin"
+          Write-Host "rc.exe: $rc"
+          Write-Host "mt.exe: $mt"
+          Add-Content -Path $env:GITHUB_PATH -Value $sdkBin
+
+          $cmakeArgs = @(
+            "-S", "llama.cpp", "-B", "llama.cpp/build", "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DGGML_HIP=ON",
+            "-DGGML_HIP_RCCL=OFF",
+            "-DGGML_HIP_NO_VMM=OFF",
+            "-DGGML_HIP_GRAPHS=ON",
+            "-DGGML_HIP_MMQ_MFMA=ON",
+            "-DGGML_HIP_EXPORT_METRICS=OFF",
+            "-DGGML_NATIVE=OFF",
+            "-DGGML_AVX2=ON", "-DGGML_FMA=ON", "-DGGML_F16C=ON",
+            "-DGPU_TARGETS=$env:GPU_TARGET",
+            "-DCMAKE_C_COMPILER=$clang",
+            "-DCMAKE_CXX_COMPILER=$clangxx",
+            "-DCMAKE_HIP_COMPILER=$clang",
+            "-DCMAKE_C_FLAGS=-Wno-error=incompatible-pointer-types",
+            "-DCMAKE_RC_COMPILER=$rc",
+            "-DCMAKE_PREFIX_PATH=$env:CMAKE_PREFIX_PATH",
+            "-DHIP_PATH=$sdk",
+            "-DLLAMA_BUILD_TESTS=OFF",
+            "-DLLAMA_BUILD_EXAMPLES=OFF"
+          )
+          & cmake @cmakeArgs 2>&1 | Tee-Object -FilePath configure.log
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content configure.log -Tail 250 | ForEach-Object { Write-Host "::error::$_" }
+            throw "cmake configure failed"
+          }
+
+      - name: Build
         shell: pwsh
         timeout-minutes: 300
         run: |
           $ErrorActionPreference = "Stop"
-          $sdk = $env:ROCM_SDK
-          $env:HIP_PATH = $sdk
-          $env:HIP_PLATFORM = "amd"
-          $env:PATH = "$sdk\bin;$env:PATH"
-          $clang   = Join-Path $sdk "lib\llvm\bin\clang.exe"
-          $clangxx = Join-Path $sdk "lib\llvm\bin\clang++.exe"
-          $prefix  = Join-Path $sdk "lib\cmake"
-          cmake -S llama.cpp -B llama.cpp/build -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DGGML_HIP=ON `
-            -DGGML_HIP_RCCL=OFF `
-            -DGGML_HIP_NO_VMM=OFF `
-            -DGGML_HIP_GRAPHS=ON `
-            -DGGML_HIP_MMQ_MFMA=ON `
-            -DGGML_HIP_EXPORT_METRICS=OFF `
-            -DGGML_NATIVE=OFF `
-            -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON `
-            -DGPU_TARGETS="$env:GPU_TARGET" `
-            -DCMAKE_C_COMPILER="$clang" `
-            -DCMAKE_CXX_COMPILER="$clangxx" `
-            -DCMAKE_HIP_COMPILER="$clang" `
-            -DCMAKE_PREFIX_PATH="$prefix" `
-            -DHIP_PATH="$sdk" `
-            -DLLAMA_BUILD_TESTS=OFF `
-            -DLLAMA_BUILD_EXAMPLES=OFF
-          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
-          cmake --build llama.cpp/build --target llama-server llama-cli llama-bench --parallel 4
-          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+          & cmake --build llama.cpp/build --target llama-server llama-cli llama-bench --parallel $env:PARALLEL 2>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content build.log -Tail 400 | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            Get-Content build.log -Tail 15 | ForEach-Object { Write-Host "::error::$_" }
+            throw "build failed"
+          }
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: failure-logs-${{ github.run_id }}
+          path: |
+            configure.log
+            build.log
+            llama.cpp/build/CMakeCache.txt
+            llama.cpp/build/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Verify output
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $bin = Join-Path $PWD "llama.cpp\build\bin"
+          $hipDll = Get-ChildItem $bin -Filter "ggml-hip*.dll" -ErrorAction SilentlyContinue
+          if (-not $hipDll) {
+            Get-ChildItem $bin -ErrorAction SilentlyContinue | Format-Table Name, Length
+            throw "ggml-hip*.dll was not produced - HIP backend silently failed"
+          }
           Get-ChildItem $bin | Sort-Object Name | Format-Table Name, Length
-          foreach ($f in @("llama-server.exe","llama-cli.exe","llama-bench.exe","ggml-hip.dll","amdhip64_7.dll","rocblas.dll")) {
+          foreach ($f in @("llama-server.exe","llama-cli.exe","llama-bench.exe","amdhip64_7.dll","rocblas.dll")) {
             if (-not (Test-Path (Join-Path $bin $f))) { throw "missing $f" }
           }
           $total = (Get-ChildItem $bin -Recurse -File | Measure-Object Length -Sum).Sum
@@ -165,11 +234,12 @@ jobs:
             "base    : ${{ steps.meta.outputs.base }}",
             "gpu     : ${{ inputs.gpu_target }}",
             "rocm    : $env:ROCM_VERSION",
+            "runner  : ${{ inputs.runner }}",
             "run     : ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           ) | Set-Content -Encoding utf8 (Join-Path $bin "BUILD-INFO.txt")
 
       - name: Upload build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: llama-rdna-win64-${{ steps.meta.outputs.release }}-${{ inputs.gpu_target }}-${{ steps.meta.outputs.short_sha }}
           path: llama.cpp/build/bin
