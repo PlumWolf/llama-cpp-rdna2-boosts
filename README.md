@@ -1,4 +1,6 @@
-# llama-cpp-rdna-boosts
+<p align="center">
+<img width="640" height="534" alt="llama-cpp-rdna-boosts-logo" src="https://github.com/user-attachments/assets/db3b5c5c-802a-4cfa-adf2-b69ed0aa3009" />
+</p>
 
 > **Fork note (PlumWolf)**: personal fork targeting **Windows + AMD RDNA2 / Navi 21 (`gfx1030`: RX 6800, 6800 XT, 6900 XT, 6950 XT, Radeon PRO W6800/W6900X/V620)**.
 > Builds `llama-server` / `llama-cli` / `llama-bench` via GitHub Actions with TheRock ROCm 10.2.0,
@@ -9,7 +11,7 @@
 ## Summary Overview
 
 - **What It Is**: Upstream [llama.cpp](https://github.com/ggml-org/llama.cpp) at the pinned commit in
-  [`release.json`](release.json) plus 20 RDNA-targeted patches (19 official blocks + the temporary `0300`).
+  [`release.json`](release.json) plus 21 RDNA-targeted patches (20 official blocks + the temporary `0300`).
   Not a divergent fork: the series is re-cut onto each new upstream base.  Resyncs to upstream happen weekly.
 - **Hardware**: `gfx1100` (RDNA3), `gfx1150`/`gfx1151` (RDNA3.5) and `gfx1200`/`gfx1201` (RDNA4) are
   supported, `gfx1030` (RDNA2) is best effort. See [Supported architectures](#supported-architectures).
@@ -24,8 +26,24 @@
   - run a prebuilt ROCm image (10.2, `ghcr.io/stew675/llama-cpp-rdna-boosts`): [`CONTAINERS.md`](CONTAINERS.md).
 - **What to read next**: [`patches/README.md`](patches/README.md) (per block, its knobs),
   [`ENVIRONMENT.md`](ENVIRONMENT.md) and [`DIAGNOSTIC.md`](DIAGNOSTIC.md) (every variable),
+  [`HIGH-SPEED.md`](HIGH-SPEED.md) (opt-in lossy high-speed one-liner), 
   [`COMMUNITY-CONFIG.md`](COMMUNITY-CONFIG.md) (measured configuration tables), the top of
   [`WORKLOG.md`](WORKLOG.md) (what changed recently).
+
+---
+
+## Our Driving Mantra
+
+The work in this repository always attempts to adhere to the following mantra:
+
+> "Correctness always has priority over performance, but having both at once is ideal!"
+
+and a corollary rule:
+
+> "Any change that trades speed for correctness must never be enabled by default"
+
+Whenever something is discovered that diverges from this mantra, we will be honest about it, and we will fix it.
+Repository users are encouraged to file issue reports if numerics correctness criteria are observed to not be met.
 
 ---
 
@@ -37,31 +55,40 @@ gated-delta-net prefill, BF16 KV and WMMA flash-attention, fused MoE and
 k-quant decode paths, a hybrid all-reduce, qwen4exp (Qwen3.8-Flash-Next)
 support, and an attention-memory campaign that frees several GiB of VRAM.
 
+**Correctness note (A6, r568).**  On RDNA4 with a user's `ROCBLAS_USE_HIPBLASLT=0` determinism pin, the
+pinned-mode BF16 dense GEMMs now run exact-order FP32-FMA MMB kernels that reproduce rocBLAS/TensileLite's
+`MT64x32x8_SE_AMAS2...GSU1` and `MT128x32x16_SE...GSU3` orders bit for bit (0.000000 KLD against the pinned
+stock chain; candidate logits file byte-identical), so the pin is cheap without moving numerics; the old
+divergent WMMA/tiny arm remains available only as an opt-in lossy diagnostic arm (see `INVARIANTS.md` r568,
+`DIAGNOSTIC.md` §10.2 and `benchmarks/2026-12-19-mmb-bf16-exact-order.md`).  A load-time `warn:` line on stderr
+(visible without `-lv`) announces this choice when the pinned default is active and the legacy lossy arm would be
+faster; the opt-in lossy speed settings are listed in [`HIGH-SPEED.md`](HIGH-SPEED.md).
+
 **Everything this delivery adds is default-on — you should not need to set any environment variable.**
+If you want maximum benchmark numbers and accept changed numerics, [`HIGH-SPEED.md`](HIGH-SPEED.md) collects the
+lossy speed switches into a copy-paste one-liner and a short table.
 [`ENVIRONMENT.md`](ENVIRONMENT.md) documents every end-user variable the set adds or repoints — the opt-ins,
 the tuning values and the options, with their defaults — and [`DIAGNOSTIC.md`](DIAGNOSTIC.md) holds the
 kill-switches, A/B arms and diagnostics, which you only reach for when something is wrong or you are bisecting.
 
-It ships as **20 default patches** for a clean llama.cpp checkout at the fork point named in
+It ships as **21 default patches** for a clean llama.cpp checkout at the fork point named in
 [`release.json`](release.json) — **`8e821c729`** at the time of writing (upstream master, the 2026-12-06
-re-base; release `v19-8e821c729-r489`).  `release.json` is authoritative; the number here is a convenience.
+re-base; release `v20-8e821c729-r535`).  `release.json` is authoritative; the number here is a convenience.
 
 > **r400 is the break release.** Two things changed at once and no earlier number describes them: the block set was
 > **restructured into layers** at r383 (a block now names the highest feature it carries and may hand hunks from one
 > file to several blocks, so per-block notes are layer notes), and r400 re-bases the whole set onto upstream's
 > `81a22ceb7` — 190 commits, taking the delivery from `d35dc4d9e` to a snapshot five weeks newer (a later
 > re-base, `v18-8e821c729-r450`, moved the live fork point to `8e821c729`; take it from `release.json`).  Files, block
-> numbering (19 official + the temporary `0300`) and the optional artifacts are unchanged, and every `-n 20`
+> numbering (then 19 official + the temporary `0300`; block `0019` was added at r535) and the optional artifacts are unchanged, and every `-n 20`
 > coherence anchor still reproduces exactly; the release record is the top of [`WORKLOG.md`](WORKLOG.md), the MTP gate
 > is [`benchmarks/2026-12-01-r400-mtp-4axis.md`](benchmarks/2026-12-01-r400-mtp-4axis.md), and the two obligations the
 > cut carries are `TODO` #414/#415 (upstream's `test-quant-type-selection` snapshot and the recurrent-state-depth
 > Phase C arm) plus #411 (the FA instance-set prune, deferred to r401).
 
-- **19 official supported blocks `0000`-`0018`**
-- **2 optional blocks** that are NOT in the default set and are applied only with `--include-optional`
-  (see [`optional/README.md`](optional/README.md))
-  - `0100` (two-lane prefill): [`optional/two-lane-prefill/`](optional/two-lane-prefill/README.md)
-  - `0101` (mixed K/V cache types): [`optional/mixed-kv/`](optional/mixed-kv/README.md)
+- **20 official supported blocks `0000`-`0019`**
+- **0 optional blocks at r535**: `0100` (two-lane prefill) was promoted to official block `0019` and
+  archived at `archive/work/two-lane-prefill/`; `optional/` is empty (see [`optional/README.md`](optional/README.md))
 - **temporary block `0300`**, applied last -- a local `-sm relaxed-tensor` relaxation for the MoE amax
   architectures, kept separate so it can be dropped; see
   [block 0300](patches/README.md#0300--f0f1--temporary--sm-relaxed-tensor)
@@ -69,6 +96,11 @@ re-base; release `v19-8e821c729-r489`).  `release.json` is authoritative; the nu
   whose base carries upstream's own commit; the two `src/models/qwen4exp.cpp` adaptations it needed live in
   [block 0010](patches/README.md#0010--f3--the-qwen4exp-hyper-connection--lightning-indexer--qsa-family) now
   (`TODO` #426).  A Qwen4 checkpoint loads from the base itself.
+- **exact sequence-parallel prefill (r569, correctness audit A5):** `LLAMA_SEQPAR` ships ON on non-Windows and
+  its per-layer gathers now use the **exact F32 wire**, bit-identical to `LLAMA_SEQPAR=0`; the lossy wire remains
+  opt-in (see [`HIGH-SPEED.md`](HIGH-SPEED.md)).  See
+  [block 0012](patches/README.md#0012--f5--the-modelloadergraphcontext-seams) and
+  [`ENVIRONMENT.md`](ENVIRONMENT.md) §21.
 
 Each block is one `git am` commit, and the series is linear (a block assumes its predecessors), so the set
 is applied whole.
@@ -76,24 +108,27 @@ is applied whole.
 ```bash
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
 git checkout 8e821c729   # release.json .base is authoritative
-bash <path-to-this-repo>/scripts/apply-all.sh .   # creates branch rdna-boosts (19 commits)
+bash <path-to-this-repo>/scripts/apply-all.sh .   # creates branch rdna-boosts (21 commits)
 
 # OPT-IN, not part of the delivery: optional artifacts on top (NOT the release tree)
 bash <path-to-this-repo>/scripts/apply-all.sh --include-optional .       # asks [y/N] per artifact
 bash <path-to-this-repo>/scripts/apply-all.sh --include-optional-all .   # every artifact, no prompt
 
 # OPT-IN, not part of the delivery: a beta candidate on top (NOT the release tree -- beta testing only)
-bash <path-to-this-repo>/scripts/apply-all.sh --include-beta .   # 20 default blocks + beta/*/*.patch
+bash <path-to-this-repo>/scripts/apply-all.sh --include-beta .   # 21 default blocks + beta/*/*.patch
 ```
 
-- One-line summary of each block: [The patch blocks](#the-patch-blocks-official-0000-0018--temporary-0300--optional-01000101)
+- One-line summary of each block: [The patch blocks](#the-patch-blocks-official-0000-0019--temporary-0300)
 - What each block contains, its knobs and its purity notes: [`patches/README.md`](patches/README.md)
 - The folded `mmb`/QSA campaign: [block 06](archive/docs/patch-notes-history.md#block-06--mmb-and-mmf32-the-quantized-and-the-f32-prefill-gemm)
 - Every environment variable, with its default and class: [`ENVIRONMENT.md`](ENVIRONMENT.md) (the knobs)
   and [`DIAGNOSTIC.md`](DIAGNOSTIC.md) (the switches, A/B arms and diagnostics)
 - **Running a model bigger than your VRAM on one card** (`-ncmoe` + the MoE expert cache, with the
   measured config tables and the measurement method, including the looping `inkling2_loop` shape where only
-  the non-looping layers are worth hosting): [`COMMUNITY-CONFIG.md`](COMMUNITY-CONFIG.md)
+  the non-looping layers are worth hosting): [`COMMUNITY-CONFIG.md`](COMMUNITY-CONFIG.md).  The cache is
+  `MOE_EXPERT_CACHE_MIB` (per device, on by default); upstream's `--moe-cache-mib` sizes that same cache as a
+  total and `--moe-cache-cpu-share` is accepted and ignored, because upstream's engine is dormant with these
+  patches applied ([`ENVIRONMENT.md`](ENVIRONMENT.md) §1.2)
 - What changed recently: [`WORKLOG.md`](WORKLOG.md) (today's entries at the top, the index of earlier days at
   the end)
 - Current status and validation: [`release.json`](release.json) (source of truth) and [`MANIFESTS.md`](MANIFESTS.md)
@@ -103,8 +138,8 @@ bash <path-to-this-repo>/scripts/apply-all.sh --include-beta .   # 20 default bl
 Frozen deliveries are published as GitHub Releases and tagged in this repo
 (the tag is the release identity: `v<blocks>-<fork-point>-r<N>`, e.g. **`v18-919794500-r377`**; the block
 count in the tag is the **official** `00xx` count, so `v15-*` tags are the 15-block releases up to r177,
-`v16-*` the 16-official-block releases from r178 on, `v18-*` the 18-official-block releases up to r468, and `v19-*` the current 19.  The temporary `0300` and
-the optional `01xx` blocks are never counted (`AGENTS.md`).  `r1` is the
+`v16-*` the 16-official-block releases from r178 on, `v18-*` the 18-official-block releases up to r468, `v19-*` the 19-official-block releases through r534, and
+`v20-*` the current 20.  The temporary `0300` and the optional `01xx` blocks are never counted (`AGENTS.md`).  `r1` is the
 re-base of the set onto that fork point and every later `rN` is a dated change recorded in
 [`WORKLOG.md`](WORKLOG.md), newest first, with the earlier days in [`archive/worklog/`](archive/worklog/)).
 
@@ -165,8 +200,8 @@ of the box; a source build sets its own `-DAMDGPU_TARGETS`.
 ├── COMMUNITY-CONFIG.md    # running a model bigger than VRAM (`-ncmoe` + the expert cache; per-shape tables)
 ├── CONTRIBUTORS.md        # the credit register: who owns what (co-authored-by / reported-by per block)
 ├── NOTICE                 # licence scope of the applied tree (block 03's Apache-2.0 kernels)
-├── rdna-boosts-all.patch  # convenience: the entire 20-patch default net as ONE patch
-├── patches/               # the delivery set: official 0000-0018 + temporary 0300 (one `git am` block each)
+├── rdna-boosts-all.patch  # convenience: the entire 21-patch default net as ONE patch
+├── patches/               # the delivery set: official 0000-0019 + temporary 0300 (one `git am` block each)
 │   ├── README.md          # the per-block reference: what each block is, its knobs, its purity notes
 │   └── FILE-SET-RETIREMENTS.tsv # re-base decision rows: a deliberate retirement a block may lose (gate 38)
 ├── scripts/               # apply / regenerate / validate / publish tooling; index: scripts/README.md
@@ -187,19 +222,19 @@ of the box; a source build sets its own `-DAMDGPU_TARGETS`.
 │                          #   apply with `apply-all.sh --include-beta`; currently: the two-arm server
 │                          #   (v2, replacing the withdrawn block 17) as three patch files -- KNOWN OPEN
 │                          #   DEFECT, it corrupts under heavy concurrent load (TODO #378); see beta/README.md
-├── optional/              # opt-in blocks 0100/0101 (NOT part of the default delivery; apply with
-│                          #   `apply-all.sh --include-optional` and a [y/N] per artifact, numeric order)
+├── optional/              # no optional artifacts at r535 (0100 promoted to block 0019; apply-all still
+│                          #   accepts `--include-optional` for any future 01xx artifact)
 ├── upstream/              # upstream-PR candidates: one sub-directory each (README.md + patch) + index
 ├── third_party/radiance/  # Apache-2.0 attribution for block 03's libr4d-derived GDN kernels (LICENSE + NOTICE)
 ├── utilities/             # measurement/reporting tools, never applied (e.g. storage-oracle/); see utilities/README.md
 └── archive/               # the rest: archive/work/ (closed experiments + the archived wip/ trees) + archive/docs/ (history)
 ```
 
-### The patch blocks: official `0000`-`0018` + temporary `0300` + optional `0100`/`0101`
+### The patch blocks: official `0000`-`0019` + temporary `0300`
 
-One `git am` commit per row, applied in filename order: `0000`-`0018` then `0300`.  The optional
-`0100`/`0101` are **not** in this table and never in the default apply -- see
-[`optional/README.md`](optional/README.md).  **Since r383 a block is a LAYER**: the label names the
+One `git am` commit per row, applied in filename order: `0000`-`0019` then `0300`.
+**There are no optional artifacts at r535** -- `0100` was promoted to block `0019` and archived at
+`archive/work/two-lane-prefill/`; see [`optional/README.md`](optional/README.md).  **Since r383 a block is a LAYER**: the label names the
 highest-level feature the layer carries, its content is that layer plus whatever foundational
 infrastructure the feature needs, and one TU may receive hunks from several blocks.  Each row links the
 block's section in [`patches/README.md`](patches/README.md), which lists what that block **adds** (its
@@ -227,6 +262,8 @@ under the r382 numbering, are in
 | [`0015`](patches/README.md#0015--f6--the-uma-gtt-expert-store) | **F6** | the UMA GTT expert store and the `-lme` host-expert budget, which sizes an APU's store and a discrete GPU's pinned per-expert pool. |
 | [`0016`](patches/README.md#0016--f6--the-server) | **F6** | the server: the prompt admission policy (max-min fair share, `-ib`, the skew, the duty cycle), the KV admission and full stop, and idle-slot parking. |
 | [`0017`](patches/README.md#0017--f6f7--the-cliargs-surface-and-the-catalogues) | **F6/F7** | the CLI/args surface (one `add_opt()` line per option, the `-of` tag table), the two catalogues (`ENVIRONMENT.md`, `DIAGNOSTIC.md`) and the three generated docs. |
+| [`0018`](patches/README.md#0018--f7--the-load-time-model-scan) | **F7** | the load-time model scan (GGUF tail/padding/metadata + chat template), opt-in, and the CPU multimodal-projector file mapping (`MTMD_MMAP`). |
+| [`0019`](patches/README.md#0019--f5f6--the-two-lane-prefill) | **F5/F6** | the two-lane prefill: a second backend scheduler with interleaved consecutive prefill ubatches, the sub-ubatch split, `--two-lane-prefill` / `-tlp` (**default off**), and the arm gate's refusals/warnings. |
 | [`0300`](patches/README.md#0300--f0f1--temporary--sm-relaxed-tensor) | **F0/F1** | **TEMPORARY**: `-sm relaxed-tensor`, a tensor split that also admits a replicated tensor whose values differ per device (`flint`/`mellum`/`mistral4`).  In the default apply but **not an official block**; deleting the patch returns the tree to `-sm tensor`. |
 
 ### Patch Organization Layers (What does F0 - F7 mean)
@@ -281,7 +318,9 @@ HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli -m <model> -ngl 99 -sm tensor -m
 >
 > **KV-cache quantisation:** a **source build** compiles native flash-attention K/V pairs for `f16`, `bf16`,
 > `q8_0`, `q5_1`, `q4_0`, `iq4_nl` and `f8_e4m3` (seven; `q4_1` and `q5_0` were retired at r443), so every
-> KV cache type a consumer has a reason to pick is read natively.  The **images** ship five of them (`f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`) for their own size
+> KV cache type a consumer has a reason to pick is read natively.  Use `iq4_nl` where a model recipe names
+> `q4_1` (same-or-smaller cache, lower KLD at depth) and `q5_1` where it names `q5_0`; both are in the
+> default pair set.  The **images** ship five of them (`f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`) for their own size
 > budget: a `q4_0`/`q4_1`/`q5_0`/`iq4_nl` cache in an image still works but stages through f16 -- correctness
 > unaffected, decode slower at depth (measured -22 % with a q4_0 27B cache at d98304) -- so in an image use
 > `-ctk q8_0 -ctv q8_0` (or `q5_1`) for a long context:
@@ -375,7 +414,7 @@ following users for the assistance in finding issues and offering solutions!
 - https://github.com/eoprede
 - https://github.com/jstamagal  (PR #338: three RDNA2-`gfx1030` improvements, folded into the delivery as RDNA2-gated code in r334 — a one-warp `RMS_NORM` launch for `ncols <= 128` with a `dst16`-free kernel specialization, a `GATED_DELTA_NET` chunked-prefill gate keyed on `H * n_seqs` (gfx1030 has no BF16 WMMA, so the FP32 chunked kernel only wins on a low-head long prefill), the removal of block 05's stale RDNA2 `cols_per_block`/`ncols2` caps (the RDNA2 occupancy is computed by `launch_fattn` itself now), and a `mul_mat_vec_q_moe` K-block walk with the rows side by side — bit-identical, 1.26-1.32x on quantized `MUL_MAT_ID` at `n = 1..8`; every piece is compile-gated to the RDNA2 device pass and armed at run time from the device's `cc`, so gfx1201/gfx1151/gfx1100 keep their numerics, `ENVIRONMENT.md` §7.4)
 - https://github.com/mjohanning99  (PR #312: the mixed K/V cache types — a q8_0 K with a q4_0 / q5_0 / q5_1 V read natively through a second tile type parameter, head 256 only, with the QSA refusal and the one-V-type-function contract; promoted as block 17 in r287, moved to optional block `0101` in the r288 block-number re-org, `scripts/gate-mixed-kv.sh`)
-- https://github.com/overdoingism  (PR #360: the server's tool-text protection — a tool result's, a tool call's arguments' and an assistant text's special-token strings kept as TEXT so data from a tool cannot forge a turn; folded into block 12 as the r357 amendment, default-on with a kill switch and a census, `scripts/gate-tool-text.sh`, with three integration fixes named in `archive/work/tool-text/README.md` — the space fallback keyed on the request's media rather than the server's mmproj capability, the mark strip armed with the feature so the kill switch restores stock, and a detokenize-and-compare check on the piecewise re-tokenization.  Issue #45: the RDNA4 head-256 GQA-6 decode/verify flash-attention band, reported with the diagnosis, op-level data, the round-robin KV split idea and a working opt-in patch; the r4 block-15 band is built on that submission.  PR #223: the fully-masked KV-group skip extended to the band itself, so a resident idle conversation no longer taxes the active one's decode — folded into block 05 in r133.  Issue #224: the r126 row change left widths 5..8 on a different per-column KV split, so greedy decode with a draft diverged from plain decode; the band's own 64-column instantiation is back in r134, with a build-time guard and a width probe that reaches it)
+- https://github.com/overdoingism  (PR #360: the server's tool-text protection — a tool result's, a tool call's arguments' and an assistant text's special-token strings kept as TEXT so data from a tool cannot forge a turn; folded into block `0016` as the r357 amendment, default-on with a kill switch and a census, `scripts/gate-tool-text.sh`, with three integration fixes named in `archive/work/tool-text/README.md`; **the mechanism was replaced at r499** (`TODO` #382) by the renderer's per-`is_input`-part byte spans, which also cover `user` / `system` text -- the protected-string enumeration, the space fallback and the census are still the submission's — the space fallback keyed on the request's media rather than the server's mmproj capability, the mark strip armed with the feature so the kill switch restores stock, and a detokenize-and-compare check on the piecewise re-tokenization.  Issue #45: the RDNA4 head-256 GQA-6 decode/verify flash-attention band, reported with the diagnosis, op-level data, the round-robin KV split idea and a working opt-in patch; the r4 block-15 band is built on that submission.  PR #223: the fully-masked KV-group skip extended to the band itself, so a resident idle conversation no longer taxes the active one's decode — folded into block 05 in r133.  Issue #224: the r126 row change left widths 5..8 on a different per-column KV split, so greedy decode with a draft diverged from plain decode; the band's own 64-column instantiation is back in r134, with a build-time guard and a width probe that reaches it)
 - https://github.com/pwilkin  (the `strix-halo` fork at https://github.com/pwilkin/llama.cpp/commits/strix-halo/, heavily adapted for the MMB bf16-WMMA dequant-weight GEMM work, now folded into the delivery — formerly `archive/work/mmb-general/`)
 - https://github.com/slavap  (the gfx1030 / Radeon Pro V620 bring-up: the block 00-04 add-on set (PR #165) and the FA follow-ups (PR #181, #198); PR #218: MMB's per-arch dispatch keyed to the running device (a mixed-arch box ran RDNA3 kernels on the RDNA2 card and zeroed its output projection) and the Q8_1 cache's view-offset identity + source-range guard — folded into blocks 06/08/10 in r132)
 - https://github.com/RikshaDriver  (issue #221 / PR #222: the three kq-mask fill sites that lacked their sibling's buffer guard — a hard startup abort at `-np 1` on `bailingmoe3`, root-caused and validated on gfx1102; folded into block 05 in r131)

@@ -67,27 +67,25 @@
 #                            selects a mixer this model never builds; the verdict says so instead of
 #                            implying coverage)
 #         A mismatch names the arm.
-#   NUMERIC (sha-anchored, r236): the DeepSeek-V4 HC pre/post op pair (which qwen4exp also
-#         builds through) does NOT reproduce its ggml chain and must not be required to: those
-#         two ops own the HC16 bf16 producer slots (`dsv4-hc.cu`: "a numerics change vs the F32
-#         chain, approved as a prefill re-baseline"), so `LLAMA_FUSED_DSV4_HC_PRE`/`_POST` are
-#         numeric arms, not aliases.  Measured with `gate-prefill-logits.sh --ab` on the
-#         BF16-hc class (Flash-Next GSQ-IQ3_XXS, 3 devices `-sm layer`, wikitext 512 x 40,
-#         base PPL 2.8489): pre op **0.013217 / 96.392 %** and post op **0.013198 / 96.186 %**
-#         against their own chain -- the documented re-baseline class, and *smaller* KLD than
-#         the IQ4_NL reference below.  r156's IQ4_NL point, for scale: 0.027936 / 96.471 % at
-#         base PPL 1.7888 (`MANIFESTS.md` gate 7 carries a second IQ4_NL figure, 0.021542 /
-#         95.814 %, from its own unnamed point -- both are historical, neither is a target).
-#         So byte-identity is NOT expected on any class, and the honest regression detector is
-#         the arm's OWN recorded text: each arm is deterministic per class, so `SOFT_EXPECT`
-#         anchors it and a real numeric change in either op FAILS the gate instead of printing
-#         "reported" (the hole `TODO` #292 exposed).
-#         The two SHIPPING states are numeric arms as well, because each is a combination that
-#         includes those ops: `all_ops` (the default on a Meta/tensor-split run, where
-#         `fused_dsv4_hc_post` auto-enables) and `ops_no_post` (the default on one device, where it
-#         auto-disables).  The `defaults` arm runs with NO env at all and must equal one of them --
-#         which is also what proves WHICH auto state the run took, so a flip in that default is a
-#         FAIL instead of a silently different arm set.
+#   HARD, DSV4 pre/post (r566, correctness audit A3): `dsv4_pre_op` and `dsv4_post_op` (chain
+#         mixer/combine, one DSV4 op on) are byte-identical to the true chain too.  The ops used to
+#         be reported numeric arms (r236: BF16-hc class 0.013217 / 96.392 % pre and 0.013198 /
+#         96.186 % post against their chain; IQ4_NL r156: 0.027936 / 96.471 % at 10 chunks and
+#         0.021542 / 95.814 % at 40 chunks) because their collapse contracted MUL+ADD into an FMA
+#         where the chain (and r566's ops) round each MUL before the ADD.  `dsv4-hc.cu` and the
+#         `DSV4_HC_POST -> RMS_NORM -> MUL` fused kernel now use explicit RN mul/add, the
+#         `hc_gate_mix` lowering of `DSV4_HC_PRE` uses its non-FMA collapse, and the fused hc
+#         mixer collapse matches the same non-contracted chain, so both ops and the defaults that
+#         include them are exact on every reaching class and split.  The HC16 producer-slot arm
+#         (`GGML_CUDA_MMB_HC16=1`, opt-in and off here) is a separate documented BF16-rounding
+#         numerics change and is not mixed into this gate.
+#         The two SHIPPING states that include the *mixer/combine* ops remain numeric arms on a
+#         fused-mixer class because the Q8_0-up mixer is still its own arithmetic (audit A2):
+#         `all_ops` (the default on a Meta/tensor-split run, where `fused_dsv4_hc_post` auto-enables)
+#         and `ops_no_post` (the default on one device, where it auto-disables).  The `defaults` arm
+#         runs with NO env at all and must equal one of them -- which is also what proves WHICH auto
+#         state the run took, so a flip in that default is a FAIL instead of a silently different
+#         arm set.
 #   NUMERIC, mixer (r309): on a FUSED-mixer class `mix_op` is a numeric arm as well, and it is the one
 #         finding that came out of isolating the switches.  The fused mixer's *inject* half is the fused
 #         band dot kernel (`hc_mix_down_dots`), where the chain's is `build_lora_mm(w_inject, xn)` plus a
@@ -102,7 +100,9 @@
 #   The arms cover both halves independently and the CUDA-side chain fusions.
 #
 #   The hc weight TYPE decides which mixer runs, so run this once per class:
-#     * a Q8_0 or BF16 hc_attn_down GGUF  -> the fused BF16/Q8_0 mixer (fused mix arm is real)
+#     * a Q8_0 or BF16 hc_attn_down GGUF  -> the fused BF16/Q8_0 mixer (fused mix arm is real); a Q6_K up
+#       weight (r514, UD-IQ4_XS) is also fused (exact default-on since r564, audit A1) and takes the rows8
+#       Q6_K arm, stood down by LLAMA_HC_MIX_Q6K=0 (the chain kill-switch)
 #     * a post-#31028 MERGED hc_*_down_inject GGUF -> ALSO fused-capable since r303 (the op takes two
 #       row views of the merged tensor), so its class line says so instead of "chain"
 #     * any other quant (Q5_K, IQ4_NL, ...) -> the chain mixer (`mix_op` is INERT: the model never
@@ -114,10 +114,12 @@
 # ANCHORS ARE PER (class, split state, 3 devices).  A generated text is a per-split, per-device-count
 # reference, so the built-in anchor sets cover the two states of the normal 3-device invocation:
 # `meta` (a tensor split, where `fused_dsv4_hc_post` auto-enables) and `local` (one device or
-# `-sm layer`), both at CTX 8192 / NGEN 96 / `EXTRA_ARGS` as the gate defaults it, on the 2026-11-17
-# build.  The `defaults` arm decides which state a run is in, so a `-sm tensor` and a `-sm layer` run
-# are both anchored out of the box; another device count, model or `EXTRA_ARGS` needs its own anchors
-# via `SOFT_EXPECT` (or prints `reported`), and the HARD arms must agree in every case.
+# `-sm layer`), both at CTX 8192 / NGEN 96 / `EXTRA_ARGS` as the gate defaults it.  Since r566 the
+# DSV4 ops are exact, so both explicit states are text-identical and the split state is read from the
+# resolve log (`fused DeepSeek V4 HC post enabled` at -lv 4), not from a hash; the `defaults` arm
+# must still equal the expected explicit state.  A `-sm tensor` and a `-sm layer` run are both
+# anchored out of the box; another device count, model or `EXTRA_ARGS` needs its own anchors via
+# `SOFT_EXPECT` (or prints `reported`), and the HARD arms must agree in every case.
 #
 # Usage:
 #   ./gate-hc-fusions.sh [--no-faults] [MODEL.gguf]
@@ -304,13 +306,14 @@ echo "    prompt sha256=$PROMPT_SHA  (extractor: scripts/extract-generated.py)"
 echo "    logs: $KEEPOUT"
 echo
 
-# The DSV4_HC_PRE/_POST ops are NUMERIC arms, not exact reimplementations: `dsv4_hc_pre_f32`'s
-# `wbf16`/`xbf16` arms read the HC16 bf16 producer slots deliberately (see the header), so
-# `LLAMA_FUSED_DSV4_HC_PRE=0` swaps the producer precision as well as the fusion -- BF16-hc class,
-# measured r236: mean KLD 0.013217 / same-top-p 96.392 % (pre) and 0.013198 / 96.186 % (post)
-# against the chain.  Byte-identity is therefore NOT expected on any class.  Each arm IS
-# deterministic per class, so its text is anchored instead: SOFT_EXPECT (below) makes a real
-# numeric change FAIL rather than print "reported" -- the hole `TODO` #292 exposed.
+# The DSV4_HC_PRE/_POST ops are HARD arms since r566 (correctness audit A3): their collapse now
+# reproduces the chain's separate MUL and ADD roundings (non-contracted), the gated post+rms+mul
+# matcher is reached and uses the same arithmetic, and the hc_gate_mix lowering uses its non-FMA
+# collapse, so `dsv4_pre_op`/`dsv4_post_op` are byte-identical to the chain on every reaching class
+# and split.  The opt-in HC16 producer-slot arm (`GGML_CUDA_MMB_HC16=1`, off here) is a separate
+# BF16-rounding numerics change and is not mixed into this gate; the old reported-arm records
+# (BF16-hc 0.013217/96.392 % pre, 0.013198/96.186 % post; IQ4_NL 0.027936/96.471 % at 10 chunks,
+# 0.021542/95.814 % at 40 chunks) are kept in the header as history.
 # EVERY PINNED ARM NAMES ALL FOUR SWITCHES, in the order MIX COMBINE PRE POST (r309, `TODO` #341).
 # An arm that leaves one at its default is not the arm it claims to be: `fused_dsv4_hc_post` defaults
 # to `meta_split_active`, and the DSV4 ops are unreachable from a mix/combine-op graph, so a
@@ -321,10 +324,10 @@ HARD_ARMS=(
     "comb_op       :LLAMA_FUSED_HC_MIX=0 LLAMA_FUSED_HC_COMBINE=1 LLAMA_FUSED_DSV4_HC_PRE=0 LLAMA_FUSED_DSV4_HC_POST=0"
     "both_ops      :LLAMA_FUSED_HC_MIX=1 LLAMA_FUSED_HC_COMBINE=1 LLAMA_FUSED_DSV4_HC_PRE=0 LLAMA_FUSED_DSV4_HC_POST=0"
     "cuda_fuse_off :LLAMA_FUSED_HC_MIX=0 LLAMA_FUSED_HC_COMBINE=0 LLAMA_FUSED_DSV4_HC_PRE=0 LLAMA_FUSED_DSV4_HC_POST=0 GGML_CUDA_DISABLE_HC_FUSION=1"
-)
-SOFT_ARMS=(
     "dsv4_pre_op   :LLAMA_FUSED_HC_MIX=0 LLAMA_FUSED_HC_COMBINE=0 LLAMA_FUSED_DSV4_HC_PRE=1 LLAMA_FUSED_DSV4_HC_POST=0"
     "dsv4_post_op  :LLAMA_FUSED_HC_MIX=0 LLAMA_FUSED_HC_COMBINE=0 LLAMA_FUSED_DSV4_HC_PRE=0 LLAMA_FUSED_DSV4_HC_POST=1"
+)
+SOFT_ARMS=(
     "all_ops       :LLAMA_FUSED_HC_MIX=1 LLAMA_FUSED_HC_COMBINE=1 LLAMA_FUSED_DSV4_HC_PRE=1 LLAMA_FUSED_DSV4_HC_POST=1"
     "ops_no_post   :LLAMA_FUSED_HC_MIX=1 LLAMA_FUSED_HC_COMBINE=1 LLAMA_FUSED_DSV4_HC_PRE=1 LLAMA_FUSED_DSV4_HC_POST=0"
 )
@@ -354,8 +357,9 @@ unset n sw arm
 # a generated text is a per-split, per-device-count reference (INVARIANTS: a tensor-split text is a
 # reference for ITS device count).  `meta` is the state a TENSOR split takes -- a Meta device in the
 # graph, which is also what turns `fused_dsv4_hc_post` on -- and `local` is one device or `-sm layer`.
-# The `defaults` arm (below) is what decides which state this run is in, and every built-in set is a
-# 3-device measurement on the 2026-11-17 (r308) build:
+# The resolve-log state probe (below) decides which state this run is in; every built-in set below is
+# a 3-device measurement, re-derived together on the r566 tree (2026-12-18; the r308/r400/r537 rows
+# remain as history):
 #   fused-mixer class (BF16/Q8_0 hc_attn_down), **Flash-Next STEW675-IQ4_NL** -- the gate's default MODEL since
 #   2026-12-01, after r400 (`TODO` #369: the rows above used to be the GSQ-IQ3_XXS file's, which is retired; its values stay in the
 #   history below).  Re-derived 2026-12-01 on the r400 tree, 3 devices:
@@ -377,6 +381,15 @@ unset n sw arm
 #     `-sm layer` : true chain 453 f242246a382b | the four hard arms all 453 (identical)
 #                   dsv4_pre_op 453 f242246a382b | dsv4_post_op 444 7ea23f309705
 #                   all_ops 459 9f8819c4c2c5 | ops_no_post 453 f242246a382b
+# RE-ANCHORED 2026-12-15 (r537): the Q8_1 block-sum correction (`ds.y = d * sum(q)`, upstream #31247)
+# repair restored every delivery Q8_1 writer to quantize_q8_1's arithmetic, which moves the fused-mixer
+# class's text (the Q8_1 consumers read the corrected sum).  Both states were re-derived together from a
+# full `SOFT_EXPECT=""` run per state on the r537 tree:
+#   `-sm tensor`: chain/mix/comb/both_ops/cuda_fuse_off 438 f346d80be400 | dsv4_pre 435 24065b62aaa1
+#                 dsv4_post 443 613e8584cff1 | all_ops 436 01e567764365 | ops_no_post 447 67c702f37641
+#   `-sm layer` : chain/comb_op/cuda_fuse_off 436 01e567764365 | mix_op/both_ops 438 f346d80be400
+#                 dsv4_pre 443 d9198ab910b6 | dsv4_post 443 613e8584cff1 | all_ops 436 5fa243ee997e
+#                 ops_no_post 438 f346d80be400
 # RE-ANCHORED 2026-12-01 (after r400) for the `fusedmixer` rows: the default MODEL moved to the STEW675-IQ4_NL file
 # (`TODO` #369), and an anchor set is per (class, split state), not per file -- so the class's rows had to be
 # re-derived for the file the gate now runs.  Both states were re-derived TOGETHER from a full `SOFT_EXPECT=""` run
@@ -419,12 +432,19 @@ case "$HC_TYPE" in
 esac
 anchors_for() { # $1 = hc class, $2 = split state (meta|local)
     case "$1/$2" in
-        # re-derived 2026-11-21 (r328) from the RELEASED r327 binaries, which read these values byte for
-        # byte -- see the "RE-ANCHORED" note in the header.  `chain_chain` is anchored as well now.
-        fusedmixer/meta)  echo "chain_chain=01e567764365 mix_op=ea0ee188bd5e dsv4_pre_op=24065b62aaa1 dsv4_post_op=01e567764365 all_ops=24065b62aaa1 ops_no_post=24065b62aaa1" ;;
-        fusedmixer/local) echo "chain_chain=01e567764365 mix_op=01e567764365 dsv4_pre_op=24065b62aaa1 dsv4_post_op=5fa243ee997e all_ops=f346d80be400 ops_no_post=01e567764365" ;;
-        iq4nl/meta)       echo "dsv4_pre_op=7ea23f309705 dsv4_post_op=9b4b033b33f7 all_ops=a5d0ec7b809d ops_no_post=7ea23f309705" ;;
-        iq4nl/local)      echo "dsv4_pre_op=f242246a382b dsv4_post_op=7ea23f309705 all_ops=9f8819c4c2c5 ops_no_post=f242246a382b" ;;
+        # RE-ANCHORED 2026-12-18 (r566, correctness audit A3 + A2): DSV4_HC_PRE/_POST are exact to the chain
+        # (r566), and the Q8_0-up fused mixer is exact to the chain too (A2), so `mix_op` is a HARD arm on the
+        # fused-mixer class (when the up weight is Q8_0 or Q6_K; a BF16 mixer keeps its rounding-level soft arm)
+        # and every row is re-derived together on the r566+A2 tree, 3 devices, both split states (SOFT_EXPECT=""
+        # run per state).  Old pre/post/anchor history: meta pre 24065b62aaa1 / post 613e8584cff1 / all_ops
+        # 01e567764365 / ops_no_post 67c702f37641; local pre d9198ab910b6 / post 613e8584cff1 / all_ops
+        # 5fa243ee997e / ops_no_post f346d80be400; local mix_op was f346d80be400 before A2.
+        fusedmixer/meta)  echo "chain_chain=f346d80be400 mix_op=f346d80be400 all_ops=f346d80be400 ops_no_post=f346d80be400" ;;
+        fusedmixer/local) echo "chain_chain=01e567764365 mix_op=01e567764365 all_ops=01e567764365 ops_no_post=01e567764365" ;;
+        # Chain-mixer class: the mixer switch is inert and both DSV4 ops are now exact, so every soft arm
+        # coincides with the chain and needs no anchor (the hard arms compare against the chain directly).
+        iq4nl/meta)       echo "" ;;
+        iq4nl/local)      echo "" ;;
         *)                echo "" ;;
     esac
 }
@@ -432,6 +452,18 @@ mixer_class="$mixer_builds"
 [ "$mixer_class" = "chain" ]   && echo "    mixer: chain (this class never builds GGML_OP_HC_MIX: the mix_op arm is inert)"
 [ "$mixer_class" = "fused" ]   && echo "    mixer: fused (the model builds GGML_OP_HC_MIX in the decode band)"
 [ "$mixer_class" = "unknown" ] && echo "    mixer: UNKNOWN (no hc_attn_down type line; mix_op is graded as numeric, never as inert)"
+LOWRANK="$(types_of "$MODEL" | sed -n 's/^lowrank: //p' | head -1)"
+MIXER="$(types_of "$MODEL" | sed -n 's/^mixer: //p' | head -1)"
+UP_TYPE="$(types_of "$MODEL" | sed -n 's/^blk\.0\.hc_attn_up\.weight[[:space:]]*//p' | head -1)"
+HC_DOWN_TYPE="$(types_of "$MODEL" | awk '/^blk\.0\.hc_attn_(down|down_inject)\.weight/{print $2; exit}')"
+# The Q8_0-up fused mixer (A2) and the Q6_K-up fused mixer (A1) both replay the unfused chain bit for bit
+# since r564/r566+A2, so `mix_op` is a HARD arm on those classes.  A BF16 mixer (GSQ-RCO) stays the
+# rounding-level numeric arm it has always been (the BF16 chain's inject/up is a different kernel family).
+mix_op_exact=0
+if [ "$mixer_class" != "chain" ] && [ "$HC_DOWN_TYPE" = "Q8_0" ] &&
+   { [ "$UP_TYPE" = "Q8_0" ] || [ "$UP_TYPE" = "Q6_K" ]; }; then
+    mix_op_exact=1
+fi
 
 declare -A RC_OF=()
 declare -A SHA_OF=()
@@ -462,12 +494,21 @@ done
 
 # ---- verdicts.  Two passes, because the `defaults` arm is what decides the split state, and the
 # state picks the anchor set for the numeric arms: the arms all run first, then are graded.
+# r566: the POST op is bit-identical to the chain, so `all_ops` and `ops_no_post` now produce the
+# same text and the hashes cannot say which side of the performance-based split default ran.  Ask
+# the resolve log (INFO: "fused DeepSeek V4 HC post enabled" at -lv 4; the local default leaves
+# fused_dsv4_hc_post false and resolve() returns without printing).
 STATE=""
-if [ "${SHA_OF[defaults]:-x}" = "${SHA_OF[all_ops]:-y}" ] && \
-   [ "${CHARS_OF[defaults]:-0}" = "${CHARS_OF[all_ops]:-1}" ]; then
+state_probe_log="$KEEPOUT/state_probe.log"
+HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}" timeout "$TIME_LIMIT" "$LLAMA_CLI" -m "$MODEL" -c "$CTX" \
+    $EXTRA_ARGS -p "$PROMPT" -n 1 --seed 42 --temp 0 --no-display-prompt --single-turn -lv 4 \
+    > "$state_probe_log" 2>&1
+state_probe_rc=$?
+if [ "$state_probe_rc" -ne 0 ]; then
+    echo "FAIL: split-state probe exited $state_probe_rc" >&2
+elif grep -q "fused DeepSeek V4 HC post enabled" "$state_probe_log"; then
     STATE=meta
-elif [ "${SHA_OF[defaults]:-x}" = "${SHA_OF[ops_no_post]:-y}" ] && \
-     [ "${CHARS_OF[defaults]:-0}" = "${CHARS_OF[ops_no_post]:-1}" ]; then
+else
     STATE=local
 fi
 ANCHOR_SET="${SOFT_EXPECT-$(anchors_for "$HC_CLASS" "$STATE")}"
@@ -491,11 +532,10 @@ for arm in "${ARMS[@]}"; do
     rc="${RC_OF[$name]:-1}"; chars="${CHARS_OF[$name]:-0}"; sha="${SHA_OF[$name]:-none}"
     soft=0
     for s in "${SOFT_ARMS[@]}"; do [ "${s%%:*}" = "${arm%%:*}" ] && soft=1; done
-    # on a class that BUILDS the fused mixer, mix_op is a numeric arm too: the op's inject half is
-    # the fused band dot kernel where the chain's is the lora GEMM, so its logits are rounding-level
-    # but not bit-identical (measured: KLD 0.000000 / same-top-p 100.000 %, 20 x 512 wikitext), and a
-    # greedy near-tie can flip.  On a chain-mixer class the switch is inert and it stays hard.
-    if [ "$name" = "mix_op" ] && [ "$mixer_class" != "chain" ]; then soft=1; fi
+    # on a class that BUILDS the fused mixer, mix_op is HARD when the class's fused mixer is exact (Q8_0
+    # up since A2, Q6_K up since A1) and numeric only for the BF16 mixer family (rounding-level vs the
+    # BF16 chain, a greedy near-tie can flip).  On a chain-mixer class the switch is inert and stays hard.
+    if [ "$name" = "mix_op" ] && [ "$mixer_class" != "chain" ] && [ "$mix_op_exact" != 1 ]; then soft=1; fi
     log="$KEEPOUT/$name.log"
     verdict=""
     if [ "$rc" -ne 0 ]; then
@@ -517,13 +557,18 @@ for arm in "${ARMS[@]}"; do
             verdict="reference (true chain)"
         fi
     elif [ "$name" = "defaults" ]; then
-        # the shipping state must equal one of the two explicit states; naming which one is what
-        # proves the split-dependent `fused_dsv4_hc_post` default took the side it should
+        # the shipping state must equal its explicit state; the state itself comes from the resolve
+        # log probe above (both explicit states are now text-identical after r566, so the hash alone
+        # would not say which side of the split-dependent `fused_dsv4_hc_post` default ran)
         if [ -n "$STATE" ]; then
             best=$([ "$STATE" = meta ] && echo all_ops || echo ops_no_post)
-            verdict="ok (== $best: dsv4_hc_post auto=$([ "$STATE" = meta ] && echo ON || echo OFF))"
+            if [ "$sha" = "${SHA_OF[$best]:-x}" ] && [ "$chars" = "${CHARS_OF[$best]:-y}" ]; then
+                verdict="ok (== $best: dsv4_hc_post auto=$([ "$STATE" = meta ] && echo ON || echo OFF))"
+            else
+                verdict="FAIL (probe state $STATE expects == $best, got $chars chars $sha)"
+            fi
         else
-            verdict="FAIL (equals neither of 'all_ops ops_no_post': $chars chars $sha)"
+            verdict="FAIL (split state unknown: $chars chars $sha)"
         fi
     elif [ "$name" = "both_ops" ] && [ "$mixer_class" != "chain" ]; then
         # the mixer op is on here AND in mix_op, so this pair isolates the COMBINE op with the
@@ -581,8 +626,10 @@ done
 # A model whose up rows are neither 256 nor 320 has no expectation here and reports instead.
 # The BF16 arm (ggml_cuda_op_hc_mix_bf16, r441) prints `bf16-lowrank256` / `bf16-band320`; its stand-down
 # is the model switch, because no env var of the op's own declines to the chain.
-LOWRANK="$(types_of "$MODEL" | sed -n 's/^lowrank: //p' | head -1)"
-MIXER="$(types_of "$MODEL" | sed -n 's/^mixer: //p' | head -1)"
+# A Q6_K up weight (r514, contributor PR #516: Qwen4 UD-IQ4_XS; exact default-on since r564, correctness audit A1)
+# always takes the rows8 kernel -- the Q8_0 A/B knobs do not apply to it -- so its stand-down is
+# `LLAMA_HC_MIX_Q6K=0` (the chain), not UP_PRELOAD; the model's Q8_0 head mixer (output_hc_up) may still print its
+# own line beside it.  The default fused Q6_K path is bit-identical to the chain on all three arches.
 census_case() { # $1 = arm name, $2 = env prefix
     local clog="$KEEPOUT/$1.log"
     # shellcheck disable=SC2086
@@ -593,6 +640,8 @@ census_case() { # $1 = arm name, $2 = env prefix
 }
 if [ "$MIXER" = bf16 ]; then
     CENSUS_OFF="GGML_CUDA_HC_UP_CENSUS=1 LLAMA_HC_MIX_BF16=0"
+elif [ "$UP_TYPE" = Q6_K ]; then
+    CENSUS_OFF="GGML_CUDA_HC_UP_CENSUS=1 LLAMA_HC_MIX_Q6K=0"
 else
     CENSUS_OFF="GGML_CUDA_HC_UP_CENSUS=1 GGML_CUDA_HC_UP_PRELOAD=0"
 fi
@@ -604,6 +653,7 @@ for cname in census census_off; do
     clog="$KEEPOUT/$cname.log"
     crc="$(cat "$KEEPOUT/$cname.rc" 2>/dev/null || echo 1)"
     kinds="$(sed -n 's/.*hc up: up=\([a-z0-9-]*\) nt=.*/\1/p' "$clog" | sort -u | tr '\n' ' ')"
+    q6k_kinds="$(sed -n 's/.*hc up: up=\([a-z0-9-]*\).*w_up=q6_K.*/\1/p' "$clog" | sort -u | tr '\n' ' ')"
     # what the class owes: 256 = the low-rank-256 admission (rows8 / the BF16 rank-256 replay, or the
     # reference-block emulation on a -DGGML_HIP_WARP_REDUCE_UPSTREAM build), 320 = the band path.  The
     # BF16 arm has its own two names; a chain-class model builds no GGML_OP_HC_MIX at all and reports.
@@ -612,12 +662,14 @@ for cname in census census_off; do
             bf16:256) want="bf16-lowrank256" ;;
             bf16:320) want="bf16-band320"    ;;
             q8:256)   want="lowrank256-"     ;;
-            q8:320)   want="band320-fused"   ;;
+            q8:320)   want="band320-rows-exact" ;;
             *)        want=""                ;;
         esac
         verdict="ok"
         if [ "$crc" -ne 0 ]; then verdict="FAIL (exit $crc)"
         elif [ -z "$kinds" ]; then verdict="FAIL (no 'hc up:' line: the census is not reachable)"
+        elif [ "$UP_TYPE" = Q6_K ] && [ -z "$q6k_kinds" ]; then
+            verdict="FAIL (no 'hc up:' line for w_up=q6_K: the Q6_K admission stopped matching)"
         elif [ -n "$want" ] && ! printf '%s' "$kinds" | grep -q "$want"; then
             verdict="FAIL (reads '${kinds% }', expected '$want' for mixer $MIXER lowrank $LOWRANK: the admission stopped matching)"
         elif [ -z "$want" ]; then
@@ -630,6 +682,13 @@ for cname in census census_off; do
         elif printf '%s' "$kinds" | grep -q 'bf16-'; then
             verdict="FAIL (reads '${kinds% }' with LLAMA_HC_MIX_BF16=0: the census is not tracking the decision)"
         fi
+    elif [ "$UP_TYPE" = Q6_K ]; then
+        # Q6_K up rows: the stand-down is the model switch (the chain); the Q8_0 head (if any) may still print
+        verdict="ok"
+        if [ "$crc" -ne 0 ]; then verdict="FAIL (exit $crc)"
+        elif [ -n "$q6k_kinds" ]; then
+            verdict="FAIL (reads '${q6k_kinds% }' for w_up=q6_K with LLAMA_HC_MIX_Q6K=0: the census is not tracking the decision)"
+        fi
     else
         # the kill switch: the fused shape must be gone.  256 falls to the generic per-token kernel,
         # 320 to the band kernel without the preloaded rows (both are bit-identical to what they replace)
@@ -641,7 +700,7 @@ for cname in census census_off; do
         verdict="ok"
         if [ "$crc" -ne 0 ]; then verdict="FAIL (exit $crc)"
         elif [ -z "$kinds" ]; then verdict="FAIL (no 'hc up:' line in the kill-switch arm)"
-        elif printf '%s' "$kinds" | grep -Eq 'lowrank256-|band320-fused'; then
+        elif printf '%s' "$kinds" | grep -Eq 'lowrank256-|band320-fused|band320-rows-exact'; then
             verdict="FAIL (reads '${kinds% }' with GGML_CUDA_HC_UP_PRELOAD=0: the census is not tracking the decision)"
         elif [ -n "$want" ] && ! printf '%s' "$kinds" | grep -q "$want"; then
             verdict="FAIL (reads '${kinds% }', expected '$want')"
@@ -766,6 +825,118 @@ elif [ -z "$shexp_on_kinds" ]; then
     echo "  shexp fold census: reported (no 'hc_shexp_fold' line: this class has no shared-expert gate feeding a fused combine)"; warns=$((warns+1))
 else
     echo "  shexp fold census: ok [${shexp_on_kinds% }] (silent with the switch off)"
+fi
+
+# ---- the long-prompt hc_gate_mix prefill census (T >= 256 RDNA4 / >= 512 RDNA3) ---------------
+# The short 13-token PROMPT above never crosses the hc_gate_mix prefill threshold.
+# Drive a deterministic ~700-token prompt (-ub 512, -n 1, -lv 4) across three explicit modes:
+#   mode=1 (default) : IQ4_NL/Q8_0 hc_*_up must fire via the exact INT8 path on RDNA4 (i8_exact > 0)
+#                      and via the BF16-WMMA path on RDNA3/3.5 (i8_exact = 0); BF16 hc_*_up stays
+#                      silent (opt-in only).
+#   mode=2 (opt-in)  : must emit `hc_gate_mix:` for IQ4_NL/Q8_0/BF16 hc_*_up on RDNA3/3.5/4.
+#   mode=0 (off)     : must stay completely silent (zero `hc_gate_mix:` lines).
+echo
+GM_PROMPT_FILE="$KEEPOUT/gatemix_prompt.txt"
+python3 - "$GM_PROMPT_FILE" << 'PY'
+import sys
+line = "The quick brown fox jumps over the lazy dog while testing prefill hyperconnection gating. "
+open(sys.argv[1], "w", encoding="utf-8").write(line * 40 + "\n")
+PY
+gatemix_run() {
+    HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}" timeout "$TIME_LIMIT" "$LLAMA_CLI" -m "$MODEL" \
+        -c "$CTX" -ub 512 $EXTRA_ARGS -f "$GM_PROMPT_FILE" -n 1 --seed 42 --temp 0 \
+        --no-display-prompt --single-turn -lv 4 "$@"
+}
+LLAMA_HC_GATEMIX=2 gatemix_run > "$KEEPOUT/gatemix_m2.log" 2>&1; GM_M2_RC=$?
+LLAMA_HC_GATEMIX=1 gatemix_run > "$KEEPOUT/gatemix_m1.log" 2>&1; GM_M1_RC=$?
+LLAMA_HC_GATEMIX=0 gatemix_run > "$KEEPOUT/gatemix_m0.log" 2>&1; GM_M0_RC=$?
+gm_m2_line="$(grep -m1 'hc_gate_mix:' "$KEEPOUT/gatemix_m2.log" 2>/dev/null || true)"
+gm_m1_line="$(grep -m1 'hc_gate_mix:' "$KEEPOUT/gatemix_m1.log" 2>/dev/null || true)"
+gm_m0_line="$(grep -m1 'hc_gate_mix:' "$KEEPOUT/gatemix_m0.log" 2>/dev/null || true)"
+gm_arch=0
+case "$pipe_arch_dev" in
+    gfx110[0-2]|gfx115[0-9]|gfx120[0-9]) gm_arch=1 ;;
+esac
+gm_rdna4=0
+case "$pipe_arch_dev" in
+    gfx120[0-9]) gm_rdna4=1 ;;
+esac
+gm_up_type="$(types_of "$MODEL" 2>/dev/null | awk '/blk\.0\.hc_attn_up\.weight/{print $2; exit}')"
+gm_wtype_ok=0
+gm_exact_type=0
+case "$gm_up_type" in
+    IQ4_NL|Q8_0) gm_wtype_ok=1; gm_exact_type=1 ;;
+    BF16)        gm_wtype_ok=1 ;;
+esac
+echo "long-prompt hc_gate_mix census (device ${pipe_arch_dev:-unknown}, blk.0 hc_attn_up=${gm_up_type:-unknown}):"
+if [ "$GM_M2_RC" -ne 0 ] || [ "$GM_M1_RC" -ne 0 ] || [ "$GM_M0_RC" -ne 0 ]; then
+    echo "FAIL: a long-prompt hc_gate_mix arm exited (m2=$GM_M2_RC m1=$GM_M1_RC m0=$GM_M0_RC)"; fails=$((fails+1))
+else
+    if [ -n "$gm_m0_line" ]; then
+        echo "FAIL: LLAMA_HC_GATEMIX=0 still logged '$gm_m0_line' -- kill switch did not silence hc_gate_mix"; fails=$((fails+1))
+    else
+        echo "  mode=0 (off): silent"
+    fi
+    if [ "$gm_arch" = 1 ] && [ "$gm_exact_type" = 1 ]; then
+        if [ -z "$gm_m1_line" ]; then
+            echo "FAIL: default LLAMA_HC_GATEMIX=1 logged no 'hc_gate_mix:' line on ${pipe_arch_dev} (${gm_up_type}) -- the default-on generalized path did not fire"; fails=$((fails+1))
+        elif [ "$gm_rdna4" = 1 ] && ! printf '%s' "$gm_m1_line" | grep -q 'i8_exact=[1-9]'; then
+            echo "FAIL: default LLAMA_HC_GATEMIX=1 on RDNA4 did not report i8_exact>0 ('$gm_m1_line')"; fails=$((fails+1))
+        elif [ "$gm_rdna4" = 0 ] && printf '%s' "$gm_m1_line" | grep -q 'i8_exact=[1-9]'; then
+            echo "FAIL: default LLAMA_HC_GATEMIX=1 on ${pipe_arch_dev} claimed i8_exact>0 ('$gm_m1_line') -- exact path is RDNA4-only"; fails=$((fails+1))
+        else
+            echo "  mode=1 (default): ok [$gm_m1_line]"
+        fi
+    elif [ "$gm_arch" = 1 ] && [ "$gm_up_type" = BF16 ]; then
+        if [ -n "$gm_m1_line" ]; then
+            echo "FAIL: default LLAMA_HC_GATEMIX=1 admitted BF16 hc_*_up ('$gm_m1_line') -- BF16 is opt-in (mode=2) under shipping hipBLASLt"; fails=$((fails+1))
+        else
+            echo "  mode=1 (default): silent (BF16 hc_*_up is opt-in via mode=2)"
+        fi
+    else
+        echo "  mode=1 (default): ${gm_m1_line:-silent (arch/wtype not in the default set)}"
+    fi
+    if [ "$gm_arch" = 1 ] && [ "$gm_wtype_ok" = 1 ]; then
+        if [ -z "$gm_m2_line" ]; then
+            echo "FAIL: LLAMA_HC_GATEMIX=2 logged no 'hc_gate_mix:' line on ${pipe_arch_dev} (${gm_up_type})"; fails=$((fails+1))
+        else
+            echo "  mode=2 (opt-in): ok [$gm_m2_line]"
+        fi
+    elif [ -n "$gm_m2_line" ]; then
+        echo "  mode=2 (opt-in): ok [$gm_m2_line]"
+    else
+        echo "  mode=2 (opt-in): reported (arch=${pipe_arch_dev:-unknown} wtype=${gm_up_type:-unknown} not in IQ4_NL/Q8_0/BF16 RDNA3/4 set)"; warns=$((warns+1))
+    fi
+fi
+
+echo
+# ---- the DSV4_HC_POST -> RMS_NORM -> MUL fusion census (r566) ------------------------------------
+# The post op and the post+rms+mul window are bit-identical to the chain (r566).  Force the post op on
+# a long-prompt prefill graph and prove the HC_POST_RMS matcher is reached (`fused=1`), and that its
+# kill switch silences it -- the post op's gated folding would otherwise pre-empt the three-op window.
+post_rms_run() {
+    HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}" timeout "$TIME_LIMIT" "$LLAMA_CLI" -m "$MODEL" \
+        -c "$CTX" -ub 512 $EXTRA_ARGS -f "$GM_PROMPT_FILE" -n 1 --seed 42 --temp 0 \
+        --no-display-prompt --single-turn -lv 4 "$@"
+}
+LLAMA_FUSED_DSV4_HC_POST=1 GGML_CUDA_HC_POST_RMS_DEBUG=1 post_rms_run > "$KEEPOUT/postrms_on.log" 2>&1; PR_ON_RC=$?
+LLAMA_FUSED_DSV4_HC_POST=1 GGML_CUDA_HC_POST_RMS_DEBUG=1 GGML_CUDA_HC_POST_RMS=0 post_rms_run > "$KEEPOUT/postrms_off.log" 2>&1; PR_OFF_RC=$?
+pr_on="$(grep -c 'hc-post-rms:.*fused=1' "$KEEPOUT/postrms_on.log" 2>/dev/null || true)"
+pr_off="$(grep -c 'hc-post-rms:' "$KEEPOUT/postrms_off.log" 2>/dev/null || true)"
+echo "DSV4_HC_POST -> RMS_NORM -> MUL fusion census:"
+if [ "$PR_ON_RC" -ne 0 ] || [ "$PR_OFF_RC" -ne 0 ]; then
+    echo "FAIL: a post+rms census arm exited (on=$PR_ON_RC off=$PR_OFF_RC)"; fails=$((fails+1))
+else
+    if [ "${pr_on:-0}" -lt 1 ]; then
+        echo "FAIL: GGML_CUDA_HC_POST_RMS_DEBUG=1 logged no 'hc-post-rms: ... fused=1' line -- the post+rms matcher is not reachable on this prefill graph"; fails=$((fails+1))
+    else
+        echo "  on: ok [${pr_on} fused=1 line(s)]"
+    fi
+    if [ "${pr_off:-0}" -ne 0 ]; then
+        echo "FAIL: GGML_CUDA_HC_POST_RMS=0 still logged 'hc-post-rms:' -- the switch did not silence the matcher"; fails=$((fails+1))
+    else
+        echo "  off (GGML_CUDA_HC_POST_RMS=0): silent"
+    fi
 fi
 
 echo

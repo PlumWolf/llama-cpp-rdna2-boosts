@@ -5,7 +5,7 @@
 # release.json divides the delivery into three ranges (r288, see AGENTS.md):
 #   patches/00xx-*.patch   official supported blocks (16) -- `n_blocks`, what v<N> names
 #   patches/03xx-*.patch   TEMPORARY default-applied blocks (0300-0399) -- `n_temporary`
-#   optional/*/01xx-*.patch OPTIONAL artifacts (0100, 0101) -- `n_optional`, never default
+#   optional/*/01xx-*.patch OPTIONAL artifacts (0100 today) -- `n_optional`, never default
 # `n_default` is the default apply count (00xx + 03xx).
 #
 # Checks (no compiler, no Docker, ~1 minute):
@@ -60,6 +60,15 @@
 #      `gpucore.*.gpu` dumps (1.78 GB) staged by a fixup's `git add -A` and sitting in the release
 #      tree: the build compiles, every gate passes, `preserve.py` counts them as delivery files, and
 #      the only symptom is a tree that is gigabytes too large (TRAPS.md T-12).
+#  12. no delivery line passes an unparenthesized braced initializer list containing a top-level
+#      comma to a macro invocation (`assert(p.types == std::vector<T>{A, B})`, issue #544): a
+#      non-variadic `assert(expr)` on the reporter's libc splits the argument at the brace comma
+#      (scripts/check-macro-brace-init.py).
+#  13. no hub header (ggml.h, ggml-backend.h, llama.h, common.cuh, mm.cuh, ...) changed
+#      COSMETICALLY against the previous release (comments or whitespace only): ccache hashes
+#      dependency contents, so such an edit forces a full-tree rebuild for zero behaviour
+#      (issue #571; scripts/check-hub-header-churn.py).  A real code change is reported, not
+#      failed; --strict fails both.
 #
 # Checks 3-5 are the ones that would have caught the 2026-09-13 CI break (a
 # stale fork point) in a minute instead of after three failed matrix jobs.
@@ -223,7 +232,7 @@ repo_hits="$(git -C "$REPO_DIR" grep -I -l -e '^<<<<<<< ' -e '^=======$' -e '^>>
 # it (`optional/README.md`).  Nothing enforced that between releases until r285 (`TODO` #324): both
 # artifacts had drifted 40+ releases, so `apply-all.sh --include-optional` could not produce a verified
 # tree from either.  Since r288 the artifacts are 01xx blocks applied in NUMERIC order (0100 before
-# 0101) and each records the tree it produces alone; the cumulative order is the contract a consumer
+# 0101 was one until r513) and each records the tree it produces alone; the cumulative order is the contract a consumer
 # gets from `--include-optional-all`.
 shopt -s nullglob
 _opt_files=( "$REPO_DIR"/optional/*/01[0-9][0-9]-*.patch )
@@ -280,6 +289,15 @@ echo "==> scanning the files the delivery adds for Windows-hostile POSIX calls"
 bash "$REPO_DIR/scripts/check-windows-portability.sh" --root "$src" --diff-from "HEAD~$n_default" \
   || fail "Windows portability scan failed (see above)"
 
+# Macro brace-initializer lint (issue #544): a non-variadic assert/macro splits a braced initializer
+# list containing a comma into two arguments; the reporter's Clang/libc rejected the r540 test line
+# while this box's variadic glibc hid it.  Cheap and scoped to the delivery's lines.
+echo "==> scanning the delivery's lines for unparenthesized brace initializers in macro arguments"
+command -v python3 >/dev/null || fail "python3 is required by scripts/check-macro-brace-init.py"
+python3 "$REPO_DIR/scripts/check-macro-brace-init.py" --root "$src" --diff-from "HEAD~$n_default" \
+  || fail "macro brace-initializer scan failed (see above): a macro argument contains a braced
+     initializer list with a top-level comma; parenthesize the list (e.g. std::vector<T>({A, B}))"
+
 # Credit (AGENTS.md, "Credit for external contributions"): every handle a block note names must be registered in
 # CONTRIBUTORS.md, and every claimed credit form must really be in that block's patch.  STRICT since r370, when the
 # message-only re-cut paid the accumulated trailer debt (all 19 block trees unchanged): a contribution that lands
@@ -306,6 +324,17 @@ else
     || fail "file-set reconciliation failed: a file/symbol/block the previous release carried is missing
        from this set.  Restore it, or record the retirement in patches/FILE-SET-RETIREMENTS.tsv
        (TODO #358, INVARIANTS r331)."
+fi
+
+echo "==> checking hub-header churn against the previous release (issue #571)"
+if [ "$(git -C "$REPO_DIR" rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
+  python3 "$REPO_DIR/scripts/check-hub-header-churn.py" --repo "$REPO_DIR" --allow-skip \
+    || fail "hub-header churn check failed (see above)"
+else
+  python3 "$REPO_DIR/scripts/check-hub-header-churn.py" --repo "$REPO_DIR" \
+    || fail "hub-header churn check failed: a hub header changed only cosmetically vs the previous
+       release.  Restore its bytes; comment/whitespace edits still invalidate every dependent object
+       through ccache (issue #571)."
 fi
 
 echo "==> checking that every system symbol the delivery calls reaches its header (issue #348)"

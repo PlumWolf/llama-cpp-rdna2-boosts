@@ -224,15 +224,19 @@ f16 and the attention runs on the f16 path** (correct, and slower at depth).
 natively.  That is the `ggml/CMakeLists.txt` default: the pair set belongs to the user's `-ctk`/`-ctv`
 choice, not to the packaging.  r433 dropped `q4_1` and `q5_0` **on a measurement, not a size budget**: at
 4.5-6.0 bpw neither earns a pair (`q4_1` carries 11 % more KV than `iq4_nl` for a 34 % higher mean KLD at
-16k depth and no speed difference; `q5_0` is beaten by `q5_1` on size, quality and decode speed), and both
-stay one `-DGGML_CUDA_FA_QUANTS=` away -- `benchmarks/2026-12-05-kv-type-size-speed-quality.md`.
+16k depth; `q5_0` is beaten by `q5_1` on size, quality and decode speed).  r443 then retired both outright:
+their instance TUs were deleted and naming either in `GGML_CUDA_FA_QUANTS` is now a configure error.  A
+`q4_1` / `q5_0` cache still works through the f16-staging fallback with a warning naming `iq4_nl` / `q5_1`
+as the replacements (`benchmarks/2026-12-05-kv-type-size-speed-quality.md`,
+`benchmarks/2026-12-19-issue-578-retired-kv-types.md`).
 
 **The published images ship five of them** (`f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`), pinned by
 `-DGGML_CUDA_FA_QUANTS=` in `.devops/rdna-rocm.Dockerfile`'s build stage.  The reason is the image's own
 size budget, not a preference: each `libggml-hip-<arch>.so` carries every instance, the x86-64 link floor
 allows 4-5 arches per library (`INVARIANTS.md` r401), and nine pairs cost 422 HIP TUs against 267 at the
-five (`INVARIANTS.md` r404).  A KV cache of **`q4_0`, `q4_1`, `q5_0` or `iq4_nl`** in an IMAGE therefore takes
-the f16-staging fallback, and the dispatcher says so once per type
+five (`INVARIANTS.md` r404).  A KV cache of **`q4_0` or `iq4_nl`** in an IMAGE, and of the retired
+**`q4_1` or `q5_0`** in every build, therefore takes the f16-staging fallback, and the dispatcher says so
+once per type
 (`no FlashAttention tile/MMA kernel compiled for K/V type q4_0 ... converting K and V to f16 instead (slow)`).
 `q8_0` (`-ctk q8_0 -ctv q8_0`) and `q5_1` are the fast quantised choices in an image, and `f16`/`bf16` the
 reference ones.
@@ -738,7 +742,29 @@ assume — check it.)
   carries the host, the attempt count, the log path and the tail of the log, so the issue is diagnosable
   without shell access to the worker.  `NOTIFY=0` (log only) and `NOTIFY_REPO=<owner/repo>` (default:
   derived from `gh repo view` in the checkout) are the knobs; a missing `gh` or a failed API call is a
-  `WARNING`, never a build failure.
+  `WARNING`, never a build failure.  **Superseded failures are not filed, and a deleted issue is not
+  re-filed (2026-12-15):** `fail()` re-fetches tags and, if a newer release tag exists, logs the failure
+  without opening/commenting an issue (an abandoned tag is superseded, not a separate alarm); the issue
+  number is stored in `issue-<tag>` so deleting an issue makes the next comment warn instead of silently
+  creating a fresh one.
+* **Pushes are BOUNDED and RETRIED, and the whole tag run has a backstop timeout (2026-12-15, r535-r540).**
+  A degraded network path from the worker to GitHub's registry edge (`140.82.113/114.x`; measured on
+  `radiance` 2026-12-15: 24-26 % TCP retransmits with `cwnd:2` on the push sockets, 37-50 % ICMP loss while
+  the gateway and `1.1.1.1` were clean, `mtr` loss in the transit hops) left `podman push` stalled on a
+  30 GB image for 30 min - 3 h per attempt; r535-r540 all failed at push and the worker was pinned for the
+  day (`use of closed network connection`, a push lost to reboot, one SIGKILLed, one still stalled at
+  20 min).  `build-containers.sh` now runs every push under `CONTAINER_PUSH_TIMEOUT` (default 900 s),
+  retries it `CONTAINER_PUSH_ATTEMPTS` times (default 2) with `CONTAINER_PUSH_RETRY_DELAY` (default 30 s),
+  and pins podman's internal `--retry 1` so the loop owns the timeout and logs a clear
+  timeout/failure line.  The watcher bounds the whole tag run with `BUILD_TIMEOUT` (default 14400 s = 4 h)
+  as a last-resort guard around the tag's own script.  **A fix to these scripts only reaches tags that
+  already carry it**: the r540 tag predates them, so a manual retry of r540 should run
+  `build-containers.sh --push --prune --force` from `main` (then `--verify-only`, and update the worker's
+  `last-built`/issue state).  **On a lossy path, BBR is the escape hatch (2026-12-15):** with cubic the same
+  push collapsed to ~0.5-1.7 MB/s; `modprobe tcp_bbr` plus
+  `sysctl -w net.ipv4.tcp_congestion_control=bbr` raised it to ~26 MB/s and completed the r540 backfill
+  (~4 min).  Restore `cubic` after the transfer.  A backfill of an older release must push **only** its
+  `-<release>` tags and must not re-push the moving/fork-point tags over the current release.
 To build a release immediately instead of waiting for cron:
 
 ```bash

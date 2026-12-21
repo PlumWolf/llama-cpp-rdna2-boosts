@@ -1,12 +1,25 @@
 # `beta/` — promotion-candidate patches (NOT part of the delivery)
 
-> **EMPTY at r420 (2026-12-03).**  The last candidate, `qwen4-pr33626`, was **promoted to the temporary delivery
+> **EMPTY at r544 (2026-12-16).**  The last candidate, `server-text-reuse`, was **promoted into block `0016` at r544**
+> (contributor PR #512, `@ioctlLR`; credit in `CONTRIBUTORS.md`, submission archived at
+> [`../archive/work/server-text-reuse/`](../archive/work/server-text-reuse/README.md)).
+> Before it, **EMPTY at r543 (2026-12-16).**  The last candidate, `qsa-verify-fused`, was **promoted into block `0012` at r543**
+> (contributor PR #510, `@ioctlLR`; credit in `CONTRIBUTORS.md`, submission archived at
+> [`../archive/work/qsa-verify-fused/`](../archive/work/qsa-verify-fused/README.md)).
+> Before it, **EMPTY at r537 (2026-12-15).**  The last candidate, `fused-glu-q8-sum`, was **promoted into block `0006` at r537**
+> (contributor PR #513, `@ioctlLR`, folded with the same-class Q8_1 block-sum corrections; credit in
+> `CONTRIBUTORS.md`, the submission archived at [`../archive/work/fused-glu-q8-sum/`](../archive/work/fused-glu-q8-sum/README.md)).
+> Before it, **EMPTY at r534 (2026-12-15)**: the last candidate, `mmproj-mmap`, was **promoted into block `0018` at r534**
+> (contributor PR #511, `@ioctlLR`, merged and folded with the alignment-before-buffer correction; archiving at
+> [`../archive/work/mmproj-mmap/`](../archive/work/mmproj-mmap/README.md)).
+> Before it, **EMPTY at r420 (2026-12-03)**: the last candidate, `qwen4-pr33626`, was **promoted to the temporary delivery
 > block `0301` at r420** -- cut against that release's tree, authored by upstream PR #33626's own author with the
 > PR's `Co-authored-by:` trailers, and deleted at the next re-base, which carries all of it (`TODO` #426).  Before
-> it, the two-arm server moved back to
-> [`../wip/prefill-decode-arms/`](../wip/prefill-decode-arms/README.md) by the maintainer's decision: that
-> artifact was frozen (2026-11-23), its r382 cut no longer applies to the r383 layer tree (six files conflict) and
-> `wip/prefill-decode-arms-v2/` is the design that replaces it.  The conventions below stand for every candidate.
+> it, the two-arm server was archived, FROZEN, to
+> [`../archive/work/prefill-decode-arms/artifact-r382/`](../archive/work/prefill-decode-arms/artifact-r382/README.md)
+> by the maintainer's decision (2026-12-13): that artifact was frozen on 2026-11-23, its r382 cut no longer applies
+> to the r383 layer tree (six files conflict) and `wip/prefill-decode-arms-v2/` is the design that replaces it and
+> the campaign's only live entry.  The conventions below stand for every candidate.
 
 This directory holds **self-contained patches that are candidates for folding into the delivery block
 set**, staged for a validation window before the maintainer decides.  Nothing here is part of
